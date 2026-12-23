@@ -216,3 +216,7 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Local vector database (holds uploaded notes, never commit it)
+backend/chroma_db/
+hf-space/chroma_db/

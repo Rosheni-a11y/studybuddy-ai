@@ -3,75 +3,62 @@ MCP Tool Server for StudyBuddy AI.
 
 Exposes RAG functions as MCP tools so an LLM agent can
 decide which tool to call based on the user's request.
+
+agent.py talks to this server in-memory (no separate process).
+You can also run it on its own over stdio:  python mcp_tools.py
+
+Every tool takes a user_id so each student only sees and changes
+their own notes. The agent hides user_id from the LLM and fills it in itself.
+Note: never use print() here, it would break the stdio transport. Use logging.
 """
 
 import json
-import random
+import logging
 from fastmcp import FastMCP
-from rag_engine import ask_question, get_stats, clear_database, _get_vectorstore
+from rag_engine import ask_question, generate_quiz, get_stats, clear_database
 
-mcp = FastMCP("StudyBuddy AI", description="Study assistant with RAG-powered Q&A and quiz generation")
+logger = logging.getLogger("studybuddy.mcp")
+
+mcp = FastMCP(
+    "StudyBuddy AI",
+    instructions="Study assistant with RAG-powered Q&A and quiz generation over a student's own uploaded notes.",
+)
 
 
 @mcp.tool()
-def ask(question: str) -> str:
-    """Answer a question using the uploaded lecture notes.
+def ask(question: str, user_id: str = "anonymous") -> str:
+    """Answer a question using the student's uploaded lecture notes.
     Use this when the student asks a factual question about their study material."""
-    result = ask_question(question)
-    return json.dumps(result)
+    logger.info("ask user=%s", user_id)
+    return json.dumps(ask_question(question, user_id=user_id))
 
 
 @mcp.tool()
-def quiz(topic: str, num_questions: int = 3) -> str:
-    """Generate a multiple-choice quiz from the uploaded notes on a given topic.
-    Use this when the student wants to test themselves or says 'quiz me'."""
-    docs = _get_vectorstore().similarity_search(topic, k=6)
-
-    if not docs:
-        return json.dumps({"error": "No notes found on this topic. Upload a PDF first."})
-
-    context = "\n\n".join(doc.page_content for doc in docs)
-
-    from rag_engine import _get_client
-    response = _get_client().chat.completions.create(
-        model="qwen/qwen3.8-27b",
-        messages=[{"role": "user", "content": f"""Create {num_questions} multiple-choice questions based on these notes.
-
-NOTES:
-{context}
-
-Format each question as:
-Q1: [question]
-A) [option]
-B) [option]
-C) [option]
-D) [option]
-Answer: [letter]
-
-Make questions test understanding, not just memorization."""}],
-        temperature=0.7,
-    )
-
-    return json.dumps({
-        "topic": topic,
-        "quiz": response.choices[0].message.content,
-        "sources": [{"page": doc.metadata.get("page", 0)} for doc in docs[:3]],
-    })
+def quiz(topic: str, num_questions: int = 3, user_id: str = "anonymous") -> str:
+    """Generate a multiple-choice quiz from the student's uploaded notes.
+    Use whenever the student says 'quiz me', 'test me', 'MCQ', or wants practice questions.
+    If no specific topic is given, use 'general'. NEVER ask the student to clarify the topic."""
+    logger.info("quiz user=%s topic=%s", user_id, topic)
+    return json.dumps(generate_quiz(topic, num_questions, user_id=user_id))
 
 
 @mcp.tool()
-def stats() -> str:
-    """Get statistics about the uploaded notes (how many chunks are stored).
+def stats(user_id: str = "anonymous") -> str:
+    """Get statistics about the student's uploaded notes (how many chunks are stored).
     Use this when the student asks how much content is in their database."""
-    return json.dumps(get_stats())
+    logger.info("stats user=%s", user_id)
+    return json.dumps(get_stats(user_id=user_id))
 
 
 @mcp.tool()
-def clear() -> str:
-    """Clear all uploaded notes from the database.
-    Use this only when the student explicitly asks to delete their notes."""
-    return json.dumps(clear_database())
+def clear(user_id: str = "anonymous") -> str:
+    """Delete the student's own uploaded notes (never other students' notes).
+    Use this ONLY when the student explicitly asks to clear or delete their notes."""
+    logger.info("clear user=%s", user_id)
+    return json.dumps(clear_database(user_id=user_id))
 
 
 if __name__ == "__main__":
+    # Logging goes to stderr by default, so it does not mix with the stdio protocol.
+    logging.basicConfig(level=logging.INFO)
     mcp.run()

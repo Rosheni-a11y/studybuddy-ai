@@ -2,203 +2,76 @@
 Agentic layer for StudyBuddy AI.
 
 The LLM decides which tool to call based on the user's message.
-Tools: ask (Q&A), quiz (generate MCQ), stats (database info), clear (delete notes).
+The tools live in the MCP server (mcp_tools.py). We talk to it with the
+in-memory fastmcp Client, so no separate process is needed.
+
+Security: the LLM never sees or chooses user_id. We remove it from the
+tool schemas we show the LLM, and add the real user_id when calling a tool.
 """
 
+import asyncio
+import copy
 import json
-import os
-from rag_engine import ask_question, get_stats, clear_database, _get_vectorstore, _get_client
+import logging
 
-TOOLS = [
-    {
+from fastmcp import Client
+from mcp_tools import mcp
+from rag_engine import GROQ_MODEL, _get_client, get_uploaded_sources
+
+logger = logging.getLogger("studybuddy.agent")
+
+SYSTEM_PROMPT = "You are StudyBuddy AI, a helpful study assistant. {files_info}. You answer only from the student's uploaded notes, so ALWAYS call a tool. Questions about 'this CV', 'this document', 'my notes' or 'this topic' refer to the uploaded notes: use 'ask'. For factual questions, use 'ask'. When students want a quiz, use 'quiz'. For database info, use 'stats'. Only use 'clear' if explicitly requested. If the student asks for a quiz without a specific topic, or says 'whole chapter', 'full', 'all' or 'everything', use 'general' as the topic. When generating quizzes, match the style the student asked for: if they say 'theory' give definition/concept questions from the notes, if they say 'practical' or 'scenarios' give applied/real-world scenario questions, if they say 'both' or don't specify give a mix."
+
+_llm_tools = None  # cached tool list for the LLM, built once from the MCP server
+
+
+def _to_llm_tool(tool) -> dict:
+    """Convert one MCP tool into the Groq/OpenAI tool format, without user_id."""
+    # Newer MCP SDKs call the field input_schema; older ones call it inputSchema.
+    schema = copy.deepcopy(getattr(tool, "input_schema", None) or tool.inputSchema)
+    schema.get("properties", {}).pop("user_id", None)
+    if "user_id" in schema.get("required", []):
+        schema["required"].remove("user_id")
+    return {
         "type": "function",
-        "function": {
-            "name": "ask",
-            "description": "Answer a question using the uploaded lecture notes. Use when the student asks a factual question.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "question": {"type": "string", "description": "The student's question"}
-                },
-                "required": ["question"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "quiz",
-            "description": "Generate a multiple-choice quiz from uploaded notes. Use whenever the student says 'quiz me', 'test me', 'MCQ', or wants practice questions. If no specific topic is given, use 'general'. NEVER ask the student to clarify the topic.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "topic": {"type": "string", "description": "The topic to quiz on"},
-                    "num_questions": {"type": "integer", "description": "Number of questions (default 3)", "default": 3},
-                },
-                "required": ["topic"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "summarize",
-            "description": "Summarize the uploaded notes. Use when the student asks for a summary, overview, revision notes, or 'what is this chapter about'.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "topic": {"type": "string", "description": "Topic to summarize, or 'general' for whole chapter"}
-                },
-                "required": ["topic"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "flashcards",
-            "description": "Generate flashcards (term and definition pairs) from uploaded notes for revision. Use when the student asks for flashcards, key terms, or revision cards.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "topic": {"type": "string", "description": "Topic for flashcards, or 'general'"},
-                    "num_cards": {"type": "integer", "description": "Number of flashcards (default 5)", "default": 5},
-                },
-                "required": ["topic"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "stats",
-            "description": "Get statistics about uploaded notes. Use when the student asks how much content is stored.",
-            "parameters": {"type": "object", "properties": {}},
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "clear",
-            "description": "Delete all uploaded notes. Use ONLY when the student explicitly asks to clear or delete their notes.",
-            "parameters": {"type": "object", "properties": {}},
-        },
-    },
-]
+        "function": {"name": tool.name, "description": tool.description or "", "parameters": schema},
+    }
 
 
-def _run_tool(name: str, args: dict, user_id: str = "anonymous") -> str:
-    if name == "ask":
-        return json.dumps(ask_question(args["question"], user_id=user_id))
-    elif name == "quiz":
-        return _run_quiz(args.get("topic", "general"), args.get("num_questions", 5), user_id=user_id)
-    elif name == "summarize":
-        return _run_summarize(args.get("topic", "general"), user_id=user_id)
-    elif name == "flashcards":
-        return _run_flashcards(args.get("topic", "general"), args.get("num_cards", 5), user_id=user_id)
-    elif name == "stats":
-        return json.dumps(get_stats(user_id=user_id))
-    elif name == "clear":
-        return json.dumps(clear_database(user_id=user_id))
-    else:
-        return json.dumps({"error": f"Unknown tool: {name}"})
+async def _list_mcp_tools():
+    async with Client(mcp) as client:
+        return await client.list_tools()
 
 
-def _run_quiz(topic: str, num_questions: int = 3, user_id: str = "anonymous") -> str:
-    search_kwargs = {"k": 6}
-    if user_id != "anonymous":
-        search_kwargs["filter"] = {"user_id": user_id}
-    docs = _get_vectorstore().similarity_search(topic, **search_kwargs)
-    if not docs:
-        return json.dumps({"error": "No notes found on this topic."})
-
-    context = "\n\n".join(doc.page_content for doc in docs)
-
-    response = _get_client().chat.completions.create(
-        model="qwen/qwen3.8-27b",
-        messages=[{"role": "user", "content": f"""Create {num_questions} multiple-choice questions based on these notes.
-
-NOTES:
-{context}
-
-Format each question as:
-Q1: [question]
-A) [option]
-B) [option]
-C) [option]
-D) [option]
-Answer: [letter]
-
-Make questions test understanding, not just memorization."""}],
-        temperature=0.7,
-        max_tokens=800,
-    )
-
-    return json.dumps({
-        "topic": topic,
-        "quiz": response.choices[0].message.content,
-    })
+async def _call_mcp_tool(name: str, args: dict) -> str:
+    async with Client(mcp) as client:
+        result = await client.call_tool(name, args)
+    return result.content[0].text
 
 
-def _run_summarize(topic: str, user_id: str = "anonymous") -> str:
-    search_kwargs = {"k": 8}
-    if user_id != "anonymous":
-        search_kwargs["filter"] = {"user_id": user_id}
-    docs = _get_vectorstore().similarity_search(topic, **search_kwargs)
-    if not docs:
-        return json.dumps({"error": "No notes found to summarize."})
-
-    context = "\n\n".join(doc.page_content for doc in docs)
-
-    response = _get_client().chat.completions.create(
-        model="qwen/qwen3.8-27b",
-        messages=[{"role": "user", "content": f"""Summarize the following lecture notes into clear, organized revision notes.
-Use headings, bullet points, and highlight key concepts.
-
-NOTES:
-{context}
-
-SUMMARY:"""}],
-        temperature=0.3,
-        max_tokens=800,
-    )
-
-    return json.dumps({
-        "answer": response.choices[0].message.content,
-        "topic": topic,
-    })
+def get_llm_tools() -> list[dict]:
+    """The tool list shown to the LLM. The MCP server is the one source of truth."""
+    global _llm_tools
+    if _llm_tools is None:
+        _llm_tools = [_to_llm_tool(t) for t in asyncio.run(_list_mcp_tools())]
+    return _llm_tools
 
 
-def _run_flashcards(topic: str, num_cards: int = 5, user_id: str = "anonymous") -> str:
-    search_kwargs = {"k": 6}
-    if user_id != "anonymous":
-        search_kwargs["filter"] = {"user_id": user_id}
-    docs = _get_vectorstore().similarity_search(topic, **search_kwargs)
-    if not docs:
-        return json.dumps({"error": "No notes found for flashcards."})
+def _run_tool(name: str, args: dict, user_id: str) -> dict:
+    """Call an MCP tool. The real user_id always wins over anything the LLM sent."""
+    known = {t["function"]["name"] for t in get_llm_tools()}
+    if name not in known:
+        return {"error": f"Unknown tool: {name}"}
+    args = {**args, "user_id": user_id}
+    return json.loads(asyncio.run(_call_mcp_tool(name, args)))
 
-    context = "\n\n".join(doc.page_content for doc in docs)
 
-    response = _get_client().chat.completions.create(
-        model="qwen/qwen3.8-27b",
-        messages=[{"role": "user", "content": f"""Create {num_cards} flashcards from these lecture notes.
-
-NOTES:
-{context}
-
-Format each flashcard as:
-📌 Term: [term or concept]
-💡 Definition: [clear, concise definition]
-
-Make them useful for quick revision."""}],
-        temperature=0.4,
-        max_tokens=800,
-    )
-
-    return json.dumps({
-        "answer": response.choices[0].message.content,
-        "topic": topic,
-    })
+def _reply(tool_name: str, data: dict) -> dict:
+    return {
+        "answer": data.get("answer") or data.get("quiz") or data.get("message") or data.get("error") or str(data),
+        "sources": data.get("sources", []),
+        "tool_used": tool_name,
+    }
 
 
 def _detect_intent(message: str) -> tuple[str, dict]:
@@ -218,34 +91,37 @@ def _detect_intent(message: str) -> tuple[str, dict]:
     return "ask", {"question": message}
 
 
+def _history_to_messages(history: list | None) -> list[dict]:
+    """Turn chat history into chat messages.
+    Accepts [user, assistant] pairs (what the frontend sends)
+    or {"role": ..., "content": ...} dicts (what Gradio sends)."""
+    messages = []
+    for item in history or []:
+        if isinstance(item, dict) and item.get("role") in ("user", "assistant"):
+            messages.append({"role": item["role"], "content": str(item.get("content", ""))})
+        elif isinstance(item, (list, tuple)) and len(item) == 2:
+            messages.append({"role": "user", "content": str(item[0])})
+            messages.append({"role": "assistant", "content": str(item[1])})
+    return messages
+
+
 def agent_respond(user_message: str, history: list = None, user_id: str = "anonymous") -> dict:
-    client = _get_client()
+    uploaded_files = get_uploaded_sources(user_id=user_id)
+    files_info = f"Uploaded notes: {', '.join(uploaded_files)}" if uploaded_files else "No notes uploaded yet"
 
-    uploaded_files = _get_uploaded_sources(user_id=user_id)
-    files_info = f"Uploaded notes: {', '.join(uploaded_files)}" if uploaded_files else "No notes uploaded yet."
-
-    messages = [
-        {
-            "role": "system",
-            "content": f"You are StudyBuddy AI, a helpful study assistant. {files_info}. Use the available tools to help students. For factual questions, use 'ask'. When students want a quiz, use 'quiz'. For database info, use 'stats'. Only use 'clear' if explicitly requested. If the student asks for a quiz without specifying a topic, you may ask which topic. But if they reply with 'whole chapter', 'full', 'all', 'everything', or similar — use 'general' as the topic and generate the quiz immediately. Short replies like '1', 'yes', 'first one' after you offered options should be interpreted based on what you offered. When generating quizzes, match the style the student asked for: if they say 'theory' give definition/concept questions from the notes, if they say 'practical' or 'scenarios' give applied/real-world scenario questions, if they say 'both' or don't specify give a mix.",
-        },
-    ]
-
-    if history:
-        for h in history[-6:]:
-            if isinstance(h, (list, tuple)) and len(h) == 2:
-                messages.append({"role": "user", "content": str(h[0])})
-                messages.append({"role": "assistant", "content": str(h[1])})
-
+    # Build the conversation first: system prompt, last 6 history messages, new message.
+    messages = [{"role": "system", "content": SYSTEM_PROMPT.format(files_info=files_info)}]
+    messages += _history_to_messages(history)[-6:]
     messages.append({"role": "user", "content": user_message})
 
     try:
-        response = client.chat.completions.create(
-            model="qwen/qwen3.8-27b",
+        response = _get_client().chat.completions.create(
+            model=GROQ_MODEL,
             messages=messages,
-            tools=TOOLS,
-            tool_choice="auto",
+            tools=get_llm_tools(),
+            tool_choice="required",  # always use a tool, so answers come from the notes
             temperature=0.3,
+            max_tokens=300,
         )
 
         msg = response.choices[0].message
@@ -253,16 +129,8 @@ def agent_respond(user_message: str, history: list = None, user_id: str = "anony
         if msg.tool_calls:
             tool_call = msg.tool_calls[0]
             tool_name = tool_call.function.name
-            tool_args = json.loads(tool_call.function.arguments)
-
-            tool_result = _run_tool(tool_name, tool_args, user_id=user_id)
-            tool_data = json.loads(tool_result)
-
-            return {
-                "answer": tool_data.get("answer") or tool_data.get("quiz") or tool_data.get("message") or str(tool_data),
-                "sources": tool_data.get("sources", []),
-                "tool_used": tool_name,
-            }
+            tool_args = json.loads(tool_call.function.arguments or "{}")
+            return _reply(tool_name, _run_tool(tool_name, tool_args, user_id=user_id))
 
         return {
             "answer": msg.content,
@@ -271,25 +139,6 @@ def agent_respond(user_message: str, history: list = None, user_id: str = "anony
         }
 
     except Exception:
+        logger.warning("Tool calling failed, using keyword fallback", exc_info=True)
         tool_name, tool_args = _detect_intent(user_message)
-        tool_result = _run_tool(tool_name, tool_args, user_id=user_id)
-        tool_data = json.loads(tool_result)
-
-        return {
-            "answer": tool_data.get("answer") or tool_data.get("quiz") or tool_data.get("message") or str(tool_data),
-            "sources": tool_data.get("sources", []),
-            "tool_used": tool_name,
-        }
-
-def _get_uploaded_sources(user_id: str = "anonymous"):
-    collection = _get_vectorstore()._collection
-    if user_id != "anonymous":
-        result = collection.get(where={"user_id": user_id}, include=["metadatas"])
-    else:
-        result = collection.get(include=["metadatas"])
-    sources = set()
-    for meta in result.get("metadatas", []):
-        if meta and "source_file" in meta:
-            sources.add(meta["source_file"])
-    return list(sources)
-
+        return _reply(tool_name, _run_tool(tool_name, tool_args, user_id=user_id))

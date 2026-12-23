@@ -5,3 +5,5 @@ langchain-text-splitters
 langchain-chroma
 chromadb
 pypdf
+tokenizers<1.0
+fastmcp
