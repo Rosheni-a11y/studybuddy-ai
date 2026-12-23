@@ -12,6 +12,13 @@ from groq import Groq
 
 CHROMA_PATH = "./chroma_db"
 
+# One place for the Groq model name. Override it with the GROQ_MODEL env variable.
+GROQ_MODEL = os.getenv("GROQ_MODEL", "qwen/qwen3.8-27b")
+
+# Cap on answer length. Groq's free tier allows ~1000 output tokens per minute
+# for this model, and each chat message also spends up to 300 on picking a tool.
+MAX_TOKENS = int(os.getenv("GROQ_MAX_TOKENS", "600"))
+
 
 class ChromaDefaultEmbeddings(Embeddings):
     def __init__(self):
@@ -62,8 +69,9 @@ def upload_pdf(file_path: str, original_filename: str | None = None, user_id: st
         return {"error": "Couldn't read any text from this PDF"}
 
     splitter = RecursiveCharacterTextSplitter(
-        chunk_size=500,
-        chunk_overlap=50,
+        # 1000 characters keeps a heading together with its details (e.g. a project and its description).
+        chunk_size=1000,
+        chunk_overlap=100,
         separators=["\n\n", "\n", ". ", " ", ""],
     )
     chunks = splitter.split_documents(pages)
@@ -73,7 +81,12 @@ def upload_pdf(file_path: str, original_filename: str | None = None, user_id: st
         chunk.metadata["source_file"] = filename
         chunk.metadata["user_id"] = user_id
 
-    _get_vectorstore().add_documents(chunks)
+    # Re-uploading the same file replaces its old chunks instead of storing duplicate copies.
+    store = _get_vectorstore()
+    old_ids = store._collection.get(where={"$and": [{"user_id": user_id}, {"source_file": filename}]})["ids"]
+    if old_ids:
+        store._collection.delete(ids=old_ids)
+    store.add_documents(chunks)
 
     return {
         "filename": filename,
@@ -83,11 +96,20 @@ def upload_pdf(file_path: str, original_filename: str | None = None, user_id: st
     }
 
 
+# Notes with this many chunks or fewer (e.g. a CV, ~12,000 characters) are sent to the LLM whole.
+# The small built-in embedding model can't rank chunks of a short document reliably.
+SMALL_NOTES_CHUNKS = 12
+
+
+def _pick_k(k: int, user_id: str) -> int:
+    """How many chunks to fetch: all of them for small notes, otherwise the top k."""
+    total = get_stats(user_id)["total_chunks"]
+    return max(1, total) if total <= SMALL_NOTES_CHUNKS else k
+
+
 def ask_question(question: str, user_id: str = "anonymous") -> dict:
-    search_kwargs = {"k": 4}
-    if user_id != "anonymous":
-        search_kwargs["filter"] = {"user_id": user_id}
-    results = _get_vectorstore().similarity_search_with_score(question, **search_kwargs)
+    # Only search this user's chunks ("anonymous" is treated as its own user).
+    results = _get_vectorstore().similarity_search_with_score(question, k=_pick_k(6, user_id), filter={"user_id": user_id})
 
     if not results:
         return {
@@ -120,25 +142,58 @@ QUESTION: {question}
 ANSWER:"""
 
     response = _get_client().chat.completions.create(
-        model="qwen/qwen3.8-27b",
+        model=GROQ_MODEL,
         messages=[{"role": "user", "content": prompt}],
         temperature=0.3,
+        max_tokens=MAX_TOKENS,
     )
 
     answer = response.choices[0].message.content
 
     return {
         "answer": answer,
-        "sources": sources,
+        "sources": sources[:4],
+    }
+
+
+def generate_quiz(topic: str, num_questions: int = 3, user_id: str = "anonymous") -> dict:
+    """Make a multiple-choice quiz from this user's notes. Shared by agent.py and mcp_tools.py."""
+    docs = _get_vectorstore().similarity_search(topic, k=_pick_k(6, user_id), filter={"user_id": user_id})
+    if not docs:
+        return {"error": "No notes found on this topic. Upload a PDF first."}
+
+    context = "\n\n".join(doc.page_content for doc in docs)
+
+    response = _get_client().chat.completions.create(
+        model=GROQ_MODEL,
+        messages=[{"role": "user", "content": f"""Create {num_questions} multiple-choice questions based on these notes.
+
+NOTES:
+{context}
+
+Format each question as:
+Q1: [question]
+A) [option]
+B) [option]
+C) [option]
+D) [option]
+Answer: [letter]
+
+Make questions test understanding, not just memorization."""}],
+        temperature=0.7,
+        max_tokens=MAX_TOKENS,
+    )
+
+    return {
+        "topic": topic,
+        "quiz": response.choices[0].message.content,
+        "sources": [{"page": doc.metadata.get("page", 0)} for doc in docs[:3]],
     }
 
 
 def get_stats(user_id: str = "anonymous") -> dict:
-    if user_id != "anonymous":
-        result = _get_vectorstore()._collection.get(where={"user_id": user_id})
-        total_chunks = len(result["ids"])
-    else:
-        total_chunks = _get_vectorstore()._collection.count()
+    result = _get_vectorstore()._collection.get(where={"user_id": user_id})
+    total_chunks = len(result["ids"])
 
     return {
         "total_chunks": total_chunks,
@@ -146,29 +201,25 @@ def get_stats(user_id: str = "anonymous") -> dict:
     }
 
 
-def clear_database(user_id: str = "anonymous") -> dict:
-    if user_id != "anonymous":
-        result = _get_vectorstore()._collection.get(where={"user_id": user_id})
-        all_ids = result["ids"]
-    else:
-        all_ids = _get_vectorstore()._collection.get()["ids"]
+def clear_database(user_id: str) -> dict:
+    """Delete ONLY the given user's chunks. user_id is required on purpose:
+    there is no way to wipe every user's notes from here."""
+    if not user_id:
+        return {"error": "A user_id is required to clear notes."}
 
-    if not all_ids:
-        return {"message": "Database is already empty."}
+    ids = _get_vectorstore()._collection.get(where={"user_id": user_id})["ids"]
+    if not ids:
+        return {"message": "You have no notes to clear."}
 
-    _get_vectorstore()._collection.delete(ids=all_ids)
+    _get_vectorstore()._collection.delete(ids=ids)
 
     return {
-        "deleted": len(all_ids),
-        "message": f"Cleared {len(all_ids)} chunks from the database.",
+        "deleted": len(ids),
+        "message": f"Cleared {len(ids)} of your chunks from the database.",
     }
 
 
-def _get_uplaoded_sources():
-    collection = _get_vectorstore()._collection
-    result = collection.get(include=["metadatas"])
-    sources = set()
-    for meta in result.get("metadatas", []):
-        if meta and "source_file" in meta:
-            sources.add(meta["source_file"])
-    return list(sources)
+def get_uploaded_sources(user_id: str = "anonymous") -> list:
+    """Names of the PDFs this user has uploaded."""
+    result = _get_vectorstore()._collection.get(where={"user_id": user_id}, include=["metadatas"])
+    return sorted({meta["source_file"] for meta in result.get("metadatas") or [] if meta and "source_file" in meta})

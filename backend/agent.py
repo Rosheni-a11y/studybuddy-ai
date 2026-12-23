@@ -2,108 +2,76 @@
 Agentic layer for StudyBuddy AI.
 
 The LLM decides which tool to call based on the user's message.
-Tools: ask (Q&A), quiz (generate MCQ), stats (database info), clear (delete notes).
+The tools live in the MCP server (mcp_tools.py). We talk to it with the
+in-memory fastmcp Client, so no separate process is needed.
+
+Security: the LLM never sees or chooses user_id. We remove it from the
+tool schemas we show the LLM, and add the real user_id when calling a tool.
 """
 
+import asyncio
+import copy
 import json
-import os
-from rag_engine import ask_question, get_stats, clear_database, _get_vectorstore, _get_client
+import logging
 
-TOOLS = [
-    {
+from fastmcp import Client
+from mcp_tools import mcp
+from rag_engine import GROQ_MODEL, _get_client, get_uploaded_sources
+
+logger = logging.getLogger("studybuddy.agent")
+
+SYSTEM_PROMPT = "You are StudyBuddy AI, a helpful study assistant. {files_info}. You answer only from the student's uploaded notes, so ALWAYS call a tool. Questions about 'this CV', 'this document', 'my notes' or 'this topic' refer to the uploaded notes: use 'ask'. For factual questions, use 'ask'. When students want a quiz, use 'quiz'. For database info, use 'stats'. Only use 'clear' if explicitly requested."
+
+_llm_tools = None  # cached tool list for the LLM, built once from the MCP server
+
+
+def _to_llm_tool(tool) -> dict:
+    """Convert one MCP tool into the Groq/OpenAI tool format, without user_id."""
+    # Newer MCP SDKs call the field input_schema; older ones call it inputSchema.
+    schema = copy.deepcopy(getattr(tool, "input_schema", None) or tool.inputSchema)
+    schema.get("properties", {}).pop("user_id", None)
+    if "user_id" in schema.get("required", []):
+        schema["required"].remove("user_id")
+    return {
         "type": "function",
-        "function": {
-            "name": "ask",
-            "description": "Answer a question using the uploaded lecture notes. Use when the student asks a factual question.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "question": {"type": "string", "description": "The student's question"}
-                },
-                "required": ["question"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "quiz",
-            "description": "Generate a multiple-choice quiz from uploaded notes. Use whenever the student says 'quiz me', 'test me', 'MCQ', or wants practice questions. If no specific topic is given, use 'general'. NEVER ask the student to clarify the topic.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "topic": {"type": "string", "description": "The topic to quiz on"},
-                    "num_questions": {"type": "integer", "description": "Number of questions (default 3)", "default": 3},
-                },
-                "required": ["topic"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "stats",
-            "description": "Get statistics about uploaded notes. Use when the student asks how much content is stored.",
-            "parameters": {"type": "object", "properties": {}},
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "clear",
-            "description": "Delete all uploaded notes. Use ONLY when the student explicitly asks to clear or delete their notes.",
-            "parameters": {"type": "object", "properties": {}},
-        },
-    },
-]
+        "function": {"name": tool.name, "description": tool.description or "", "parameters": schema},
+    }
 
 
-def _run_tool(name: str, args: dict, user_id: str = "anonymous") -> str:
-    if name == "ask":
-        return json.dumps(ask_question(args["question"], user_id=user_id))
-    elif name == "quiz":
-        return _run_quiz(args.get("topic", "general"), args.get("num_questions", 5), user_id=user_id)
-    elif name == "stats":
-        return json.dumps(get_stats(user_id=user_id))
-    elif name == "clear":
-        return json.dumps(clear_database(user_id=user_id))
-    else:
-        return json.dumps({"error": f"Unknown tool: {name}"})
+async def _list_mcp_tools():
+    async with Client(mcp) as client:
+        return await client.list_tools()
 
 
-def _run_quiz(topic: str, num_questions: int = 3, user_id: str = "anonymous") -> str:
-    search_kwargs = {"k": 6}
-    if user_id != "anonymous":
-        search_kwargs["filter"] = {"user_id": user_id}
-    docs = _get_vectorstore().similarity_search(topic, **search_kwargs)
-    if not docs:
-        return json.dumps({"error": "No notes found on this topic."})
+async def _call_mcp_tool(name: str, args: dict) -> str:
+    async with Client(mcp) as client:
+        result = await client.call_tool(name, args)
+    return result.content[0].text
 
-    context = "\n\n".join(doc.page_content for doc in docs)
 
-    response = _get_client().chat.completions.create(
-        model="qwen/qwen3.8-27b",
-        messages=[{"role": "user", "content": f"""Create {num_questions} multiple-choice questions based on these notes.
+def get_llm_tools() -> list[dict]:
+    """The tool list shown to the LLM. The MCP server is the one source of truth."""
+    global _llm_tools
+    if _llm_tools is None:
+        _llm_tools = [_to_llm_tool(t) for t in asyncio.run(_list_mcp_tools())]
+    return _llm_tools
 
-NOTES:
-{context}
 
-Format each question as:
-Q1: [question]
-A) [option]
-B) [option]
-C) [option]
-D) [option]
-Answer: [letter]
+def _run_tool(name: str, args: dict, user_id: str) -> dict:
+    """Call an MCP tool. The real user_id always wins over anything the LLM sent."""
+    known = {t["function"]["name"] for t in get_llm_tools()}
+    if name not in known:
+        return {"error": f"Unknown tool: {name}"}
+    args = {**args, "user_id": user_id}
+    return json.loads(asyncio.run(_call_mcp_tool(name, args)))
 
-Make questions test understanding, not just memorization."""}],
-        temperature=0.7,
-    )
 
-    return json.dumps({
-        "topic": topic,
-        "quiz": response.choices[0].message.content,
-    })
+def _reply(tool_name: str, data: dict) -> dict:
+    return {
+        "answer": data.get("answer") or data.get("quiz") or data.get("message") or data.get("error") or str(data),
+        "sources": data.get("sources", []),
+        "tool_used": tool_name,
+    }
 
 
 def _detect_intent(message: str) -> tuple[str, dict]:
@@ -119,25 +87,36 @@ def _detect_intent(message: str) -> tuple[str, dict]:
     return "ask", {"question": message}
 
 
+def _history_to_messages(history: list | None) -> list[dict]:
+    """Turn chat history into chat messages.
+    Accepts [user, assistant] pairs (what the frontend sends)
+    or {"role": ..., "content": ...} dicts (what Gradio sends)."""
+    messages = []
+    for item in history or []:
+        if isinstance(item, dict) and item.get("role") in ("user", "assistant"):
+            messages.append({"role": item["role"], "content": str(item.get("content", ""))})
+        elif isinstance(item, (list, tuple)) and len(item) == 2:
+            messages.append({"role": "user", "content": str(item[0])})
+            messages.append({"role": "assistant", "content": str(item[1])})
+    return messages
+
+
 def agent_respond(user_message: str, history: list = None, user_id: str = "anonymous") -> dict:
-    client = _get_client()
+    # Build the conversation first: system prompt, last 6 history messages, new message.
+    uploaded_files = get_uploaded_sources(user_id=user_id)
+    files_info = f"Uploaded notes: {', '.join(uploaded_files)}" if uploaded_files else "No notes uploaded yet"
+    messages = [{"role": "system", "content": SYSTEM_PROMPT.format(files_info=files_info)}]
+    messages += _history_to_messages(history)[-6:]
+    messages.append({"role": "user", "content": user_message})
 
     try:
-        response = client.chat.completions.create(
-            model="qwen/qwen3.8-27b",
-    if history:
-              for msg in history[-6:]:
-              
-                messages=[
-                    {
-                        "role": "system",
-                        "content": "You are StudyBuddy AI, a helpful study assistant. Use the available tools to help students. For factual questions, use 'ask'. When students want a quiz, use 'quiz'. For database info, use 'stats'. Only use 'clear' if explicitly requested.",
-                    },
-                    {"role": "user", "content": user_message},
-                ],
-                tools=TOOLS,
-                tool_choice="auto",
-                temperature=0.3,
+        response = _get_client().chat.completions.create(
+            model=GROQ_MODEL,
+            messages=messages,
+            tools=get_llm_tools(),
+            tool_choice="required",  # always use a tool, so answers come from the notes
+            temperature=0.3,
+            max_tokens=300,
         )
 
         msg = response.choices[0].message
@@ -145,16 +124,8 @@ def agent_respond(user_message: str, history: list = None, user_id: str = "anony
         if msg.tool_calls:
             tool_call = msg.tool_calls[0]
             tool_name = tool_call.function.name
-            tool_args = json.loads(tool_call.function.arguments)
-
-            tool_result = _run_tool(tool_name, tool_args, user_id=user_id)
-            tool_data = json.loads(tool_result)
-
-            return {
-                "answer": tool_data.get("answer") or tool_data.get("quiz") or tool_data.get("message") or str(tool_data),
-                "sources": tool_data.get("sources", []),
-                "tool_used": tool_name,
-            }
+            tool_args = json.loads(tool_call.function.arguments or "{}")
+            return _reply(tool_name, _run_tool(tool_name, tool_args, user_id=user_id))
 
         return {
             "answer": msg.content,
@@ -163,12 +134,6 @@ def agent_respond(user_message: str, history: list = None, user_id: str = "anony
         }
 
     except Exception:
+        logger.warning("Tool calling failed, using keyword fallback", exc_info=True)
         tool_name, tool_args = _detect_intent(user_message)
-        tool_result = _run_tool(tool_name, tool_args, user_id=user_id)
-        tool_data = json.loads(tool_result)
-
-        return {
-            "answer": tool_data.get("answer") or tool_data.get("quiz") or tool_data.get("message") or str(tool_data),
-            "sources": tool_data.get("sources", []),
-            "tool_used": tool_name,
-        }
+        return _reply(tool_name, _run_tool(tool_name, tool_args, user_id=user_id))

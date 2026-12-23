@@ -9,3 +9,4 @@ langchain-chroma
 chromadb
 pypdf
 fastmcp
+tokenizers<1.0
